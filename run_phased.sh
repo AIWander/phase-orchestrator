@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # /opt/cpc/scripts/run_phased.sh
-# Two-phase agent run: 120B plans → unloads → trio executes
-# Phase 1: Nemotron-3-Super-120B (planner, ~113 GB VRAM)
-# Phase 2: Nemotron-49B (checker) + Qwen3-Coder-30B (coder) + gpt-oss-20B (driver)
+# Two-phase agent run: 120B plans -> unloads -> trio executes
+# Architecture:
+#   20B driver (llama-gpt-oss :8007) persists across phases -- never killed.
+#   Phase 1: Nemotron-3-Super-120B (planner, ~113 GB VRAM) on :8008
+#   Phase 2: Nemotron-49B (checker, :8005) + Qwen3-Coder-30B (coder, :8006)
+#
+# NOTE: code_with_qwen3 is unavailable in Phase 1 (30B not loaded).
+#       model_router returns a phase-aware error if the target port is unreachable.
 set -euo pipefail
 
 # --- Argument parsing ---
@@ -38,13 +43,38 @@ for var_name in NEMO_120B NEMO_49B QWEN GPT; do
   log "Found $var_name: $val"
 done
 
+# --- Ensure 20B driver is running (idempotent — persists across phases) ---
+if tmux has-session -t llama-gpt-oss 2>/dev/null; then
+  log "20B driver already running on :8007 — keeping it"
+else
+  log "20B driver not running — spawning on :8007 (ctx-size 32768)"
+  tmux new-session -d -s llama-gpt-oss \
+    "$LLAMA_SERVER \
+      -m '$GPT' \
+      --host 0.0.0.0 --port 8007 \
+      --jinja --flash-attn on -ngl 999 --ctx-size 32768 \
+      --temp 1.0 --top-p 1.0 --top-k 0 --reasoning-format none \
+      --alias gpt-oss-20b \
+      2>&1 | tee /tmp/llama-gpt-oss-$RUN_ID.log"
+  # Wait for 20B to come up
+  for i in $(seq 1 40); do
+    HEALTH="$(curl -sS -m 3 http://127.0.0.1:8007/health 2>/dev/null || echo '{}')"
+    if echo "$HEALTH" | grep -qE '"ok"|"status"\s*:\s*true'; then
+      log "20B driver ready after $((i*3))s"
+      break
+    fi
+    sleep 3
+  done
+fi
+
 # ============================================================
 # PHASE 1: Plan with 120B
 # ============================================================
 log "=== PHASE 1: Planning with Nemotron-3-Super-120B ==="
 
-log "Phase 1: stopping executor trio if running"
-for s in llama-gpt-oss llama-nemotron llama-qwen-coder; do
+# Kill only Phase 2 models (not the 20B driver)
+log "Phase 1: stopping Phase 2 models if running"
+for s in llama-nemotron llama-qwen-coder; do
   tmux kill-session -t "$s" 2>/dev/null || true
 done
 sleep 5  # give VRAM time to drop
@@ -172,7 +202,7 @@ STATUSEOF
 cp "$STATUS_FILE" "$TRANSCRIPT_DIR/01c-status-after-plan.md"
 log "Phase 1: plan written ($(wc -c < "$STATUS_FILE") bytes, ${PLAN_DUR}s)"
 
-# --- Phase 1 cleanup ---
+# --- Phase 1 cleanup: unload planner, keep 20B running ---
 log "Phase 1: unloading planner"
 tmux kill-session -t llama-nemo-120b 2>/dev/null || true
 sleep 8  # let VRAM free
@@ -181,7 +211,7 @@ VRAM_AFTER="$(rocm-smi --showmemuse 2>/dev/null | grep -i 'vram\|used' | head -3
 log "Phase 1: VRAM after unload: $VRAM_AFTER"
 
 # ============================================================
-# PHASE 2: Execute with trio
+# PHASE 2: Execute with 49B checker + 30B coder (20B driver already running)
 # ============================================================
 log "=== PHASE 2: Executing with trio (49B checker + 30B coder + 20B driver) ==="
 
@@ -207,19 +237,11 @@ tmux new-session -d -s llama-qwen-coder \
     --alias qwen3-coder-30b \
     2>&1 | tee /tmp/llama-qwen-coder-$RUN_ID.log"
 
-# Start gpt-oss-20B driver on :8007
-log "Phase 2: starting gpt-oss-20B on :8007"
-tmux new-session -d -s llama-gpt-oss \
-  "$LLAMA_SERVER \
-    -m '$GPT' \
-    --host 0.0.0.0 --port 8007 \
-    --jinja --flash-attn on -ngl 999 --ctx-size 16384 \
-    --temp 1.0 --top-p 1.0 --top-k 0 --reasoning-format none \
-    --alias gpt-oss-20b \
-    2>&1 | tee /tmp/llama-gpt-oss-$RUN_ID.log"
+# 20B driver is already running from pre-flight check — do NOT restart it
+log "Phase 2: 20B driver still running on :8007 (not restarted)"
 
-log "Phase 2: waiting for trio to come up"
-for port_name in "8005:nemotron-49b" "8006:qwen3-coder" "8007:gpt-oss-20b"; do
+log "Phase 2: waiting for 49B + 30B to come up"
+for port_name in "8005:nemotron-49b" "8006:qwen3-coder"; do
   p="${port_name%%:*}"
   n="${port_name##*:}"
   READY=0
@@ -237,6 +259,29 @@ for port_name in "8005:nemotron-49b" "8006:qwen3-coder" "8007:gpt-oss-20b"; do
     tail -10 /tmp/llama-*"$RUN_ID".log 2>/dev/null | tee -a "$TRANSCRIPT_DIR/run.log" || true
   fi
 done
+
+# Verify 20B is still responsive
+if ! curl -sS -m 3 http://127.0.0.1:8007/health 2>/dev/null | grep -qE '"ok"|"status"\s*:\s*true'; then
+  log "WARNING: 20B driver on :8007 became unresponsive — attempting restart"
+  tmux kill-session -t llama-gpt-oss 2>/dev/null || true
+  sleep 3
+  tmux new-session -d -s llama-gpt-oss \
+    "$LLAMA_SERVER \
+      -m '$GPT' \
+      --host 0.0.0.0 --port 8007 \
+      --jinja --flash-attn on -ngl 999 --ctx-size 32768 \
+      --temp 1.0 --top-p 1.0 --top-k 0 --reasoning-format none \
+      --alias gpt-oss-20b \
+      2>&1 | tee /tmp/llama-gpt-oss-$RUN_ID.log"
+  for i in $(seq 1 40); do
+    HEALTH="$(curl -sS -m 3 http://127.0.0.1:8007/health 2>/dev/null || echo '{}')"
+    if echo "$HEALTH" | grep -qE '"ok"|"status"\s*:\s*true'; then
+      log "20B driver recovered after $((i*3))s"
+      break
+    fi
+    sleep 3
+  done
+fi
 
 # Build driver request via Python
 log "Phase 2: invoking driver via mcpconfig /run"

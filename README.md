@@ -1,67 +1,31 @@
-# Phase-Swap Orchestrator
+# Phase Orchestrator
 
-Two-phase agent orchestrator that runs a 120B planning model and a 49B+30B+20B executor trio on a single AMD MI300X GPU, swapping VRAM between phases.
+Two-phase multi-agent orchestration for AIWander Droplet (AMD MI300X).
 
 ## Architecture
 
-```
-Phase 1 (planner exclusive, ~113 GB VRAM):
-  llama-server :8008 -> Nemotron-3-Super-120B-A12B Q6_K
-  -> writes plan to /opt/cpc/state/STATUS.md
-  -> tmux kill (frees VRAM)
-
-Phase 2 (executor trio, ~84 GB VRAM):
-  llama-server :8005 -> Nemotron-Super-49B-v1.5 Q6_K  (checker + plan steward)
-  llama-server :8006 -> Qwen3-Coder-30B-A3B Q8_0       (coder)
-  llama-server :8007 -> gpt-oss-20B Q4_K_M             (driver / tool caller)
-
-  Driver loop:
-    - Reads STATUS.md
-    - Calls plan_with_nemotron / code_with_qwen3 / check_with_nemotron via model_router
-    - Writes step-progress back to STATUS.md via host_ops
-```
-
-The result is **unlimited intelligence without VRAM ceiling** -- the 120B planner only lives during planning, then the executor trio takes over.
+- **20B Driver** (gpt-oss-20B, :8007): Always-loaded agent driver. Persists across phases.
+- **Phase 1 — Planning**: Nemotron-3-Super-120B (:8008) writes a structured plan to STATUS.md
+- **Phase 2 — Execution**: Nemotron-49B (:8005, checker) + Qwen3-Coder-30B (:8006, coder) execute the plan
 
 ## Usage
 
 ```bash
-# Simple task
-bash run_phased.sh "Write a Python function that does X"
+# Full orchestrated run (plan + execute)
+bash run_phased.sh "Your task description here"
 
-# Task from file
-bash run_phased.sh --task-file task.md
+# Swap models without running a task
+bash swap_phase.sh phase1-plan
+bash swap_phase.sh phase2-execute
 ```
 
-Transcripts are saved to `/opt/cpc/transcripts/phased-<timestamp>/`.
+## VRAM Budget
 
-## Requirements
+| Phase | Models | ~VRAM |
+|-------|--------|-------|
+| Phase 1 | 120B Q6_K + 20B Q4_K_M | ~125 GB |
+| Phase 2 | 49B Q6_K + 30B Q8_0 + 20B Q4_K_M | ~84 GB |
 
-- AMD MI300X (192 GB VRAM) or equivalent
-- llama.cpp with ROCm support
-- mcpconfig orchestrator running on :8003
-- Model files: Nemotron-3-Super-120B Q6_K, Nemotron-Super-49B Q6_K, Qwen3-Coder-30B Q8_0, gpt-oss-20B Q4_K_M
+## Output
 
-## Demo Results
-
-Tested on AMD MI300X with ROCm 6.4:
-
-| Metric | Smoke Test | Demo Run |
-|--------|-----------|----------|
-| Planner model | Nemotron-3-Super-120B | Nemotron-3-Super-120B |
-| Plan time | 7s | 14s |
-| Plan tokens | 721 | 1,349 |
-| Execution time | 71s | 64s |
-| Total time | 78s | 78s |
-| Tool calls | 32 | 50 |
-| Iterations | ~25 | 25 |
-
-The demo run produced a complete `total_bytes()` Python function with 3 unit tests (all-existing, all-missing, mixed) -- all passing.
-
-## Fallback
-
-If the 120B model fails to load (architecture not supported by the llama.cpp build), the orchestrator automatically falls back to Nemotron-49B as the planner.
-
-## License
-
-MIT
+Transcripts saved to `/opt/cpc/transcripts/phased-YYYYMMDD-HHMMSS/`
